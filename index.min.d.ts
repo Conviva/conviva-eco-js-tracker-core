@@ -305,6 +305,10 @@ interface CoreConfiguration {
     di?: {
         en: boolean;
         lim: number;
+        /** DI v2 level: ERROR | WARN | INFO, any case. Absent = off. */
+        lvl?: string;
+        /** DI v2 sample percent, default 100. */
+        pct?: number;
     };
     clickcc?: {
         en: boolean;
@@ -999,4 +1003,112 @@ declare function base64Encoding(inputString: string): string;
  * @returns
  */
 declare function base64Decoding(encodedData: string): string;
-export { version, ContextEvent, ContextGenerator, ContextFilter, ContextPrimitive, FilterProvider, RuleSet, RuleSetProvider, ConditionalContextProvider, DynamicContext, GlobalContexts, globalContexts, PluginContexts, pluginContexts, resolveDynamicContext, getSchemaParts, validateVendorParts, validateVendor, getRuleParts, isValidRule, isStringArray, isValidRuleSetArg, isSelfDescribingJson, isRuleSet, isContextCallbackFunction, isContextPrimitive, isFilterProvider, isRuleSetProvider, isConditionalContextProvider, matchSchemaAgainstRuleSet, matchSchemaAgainstRule, CorePlugin, Payload, EventJsonWithKeys, EventJson, JsonProcessor, PayloadBuilder, payloadBuilder, payloadJsonProcessor, isNonEmptyJson, isJson, SelfDescribingJson, SelfDescribingJsonArray, Timestamp, TrueTimestamp, DeviceTimestamp, CommonEventProperties, TrackerCore, CoreConfiguration, CorePluginConfiguration, CustomTags, trackerCore, SelfDescribingEvent, buildSelfDescribingEvent, PageViewEvent, buildPageView, PagePingEvent, buildPagePing, StructuredEvent, CustomEvent, NetworkRequestEvent, buildStructEvent, buildCustomEvent, buildNetworkRequestEvent, buildConvivaVideoEvent, LinkClickEvent, ButtonClickEvent, ClickAncestorAttributes, clickElementEvent, buildLinkClick, buildButtonClick, ApplicationBackgroundEvent, buildApplicationBackgroundEvent, ApplicationForegroundEvent, buildApplicationForegroundEvent, buildDiagnosticInfoEvent, removeEmptyProperties, LOG_LEVEL, Logger, LOG, base64urldecode, base64urlencode, base64encode, base64decode, base64Encoding, base64Decoding };
+/**
+ * Diagnostic Event v2 (DI v2): remote config parse and DI sample number.
+ * Design: docs/diagnostic-event-v2/DESIGN.md ("Enabling — Remote Config", "DI sample number").
+ *
+ * Pure module, no browser API. State is module-level and shared by every tracker
+ * instance on the page (same as the v1 limiter). Values are computed only when a
+ * config is applied or the client id changes, never per event.
+ */
+/** DI off: nothing is sent, not even `fail`. */
+declare const DI_LEVEL_OFF = 0;
+/** `fail` lines only. */
+declare const DI_LEVEL_ERROR = 1;
+/** Adds `retry` lines. */
+declare const DI_LEVEL_WARN = 2;
+/** Adds `start` and `success` lines. */
+declare const DI_LEVEL_INFO = 3;
+/** Default max DI events per 60 s. */
+declare const DI_DEFAULT_LIM = 30;
+/** Default DI sample percent. */
+declare const DI_DEFAULT_PCT = 100;
+/**
+ * `di.lvl`: upper-cased, `ERROR` → 1, `WARN` → 2, `INFO` → 3.
+ * Missing, not a string, blank or unknown → 0 (off).
+ */
+declare function diParseLevel(value: unknown): number;
+/** `di.lim`: a whole number above 0, otherwise 30. */
+declare function diParseLim(value: unknown): number;
+/**
+ * `di.pct`: a number, or a string holding a number (`'50'` → 50). A fraction is cut
+ * toward zero like Android `optInt` (37.5 → 37). No clamping. Anything else → 100.
+ */
+declare function diParsePct(value: unknown): number;
+/**
+ * DI sample number from a client id `a.b.c.d`, 0–100. Same hash as session replay
+ * `clientIdHashNative`, Android `SamplingUtil` and Roku, without `BigInt` or `Math.imul`:
+ * each part is taken modulo 2^32 so every step stays below 2^53 (exact), and only the
+ * low 32 bits matter for `*` and `+`.
+ *
+ * A part that is not a number counts as 0 (Android). Not a string, or not 4 parts → -1.
+ */
+declare function diSampleNumber(clid: unknown): number;
+/**
+ * Applies the `di` block of a config. Called on every config apply; a config
+ * without a `di` block (or a bad one) turns DI off. Never throws.
+ */
+declare function diApplyConfig(diConfig: unknown): void;
+/** Current DI level, 0–3. Call sites check `diGetLevel() >= n` before building anything. */
+declare function diGetLevel(): number;
+/** Current max DI events per 60 s. */
+declare function diGetLim(): number;
+/** Current DI sample percent (`dsp`). */
+declare function diGetPct(): number;
+/** DI sample number for the client id, recomputed only when the client id changes. */
+declare function diGetDsn(clid: unknown): number;
+/** DI sampled (`dss`): a valid client id and `pct >= dsn`. */
+declare function diGetDss(clid: unknown): boolean;
+/**
+ * Diagnostic Event v2 (DI v2): the shared sender used by every tracker package.
+ * Design: docs/diagnostic-event-v2/DESIGN.md ("Emit path", "Tracked Data").
+ *
+ * Kept apart from diagnostic_v2.ts because core.ts imports that file and this one
+ * imports core.ts. Pure: no browser API. State is module-level and shared by every
+ * tracker on the page; the last registered context wins.
+ *
+ * Call sites stay guard-first, e.g. `if (diGetLevel() >= DI_LEVEL_ERROR) diFail(...)`.
+ * Every function also checks the level first, so DI off never reads the clock,
+ * the client id or the core, and builds nothing.
+ */
+/** Top-level fields the tracker package knows (v1 fields kept in v2). Read only for lines that are sent. */
+interface DiTopFields {
+    cat?: number;
+    csrc?: string;
+    srn?: number;
+    ss?: boolean;
+}
+/** What a tracker package gives the sender. Set once per tracker with diSetContext. */
+interface DiContext {
+    getCore: () => TrackerCore | null | undefined;
+    getClid: () => unknown;
+    getTop?: () => DiTopFields | undefined;
+    /** True when product sampling turned this device off (mode NONE): no DI line at all. */
+    isSampledOut?: () => boolean;
+}
+/** Registers the tracker the sender uses. The last call wins. Never throws. */
+declare function diSetContext(ctx: DiContext): void;
+/** Removes the context, only if it is still the current one. Never throws. */
+declare function diClearContext(ctx: DiContext): void;
+/**
+ * True while a DI line is being built or sent. Read-only. A caller that would report a
+ * failure only once checks it first: a line asked for now is dropped by the re-entry guard.
+ */
+declare function diIsEmitting(): boolean;
+/** Resets the limiter window, the re-entry flag and the context. For tracker cleanup and tests. */
+declare function diResetEmitterState(): void;
+/**
+ * `fail` line (ERROR). Never sampled. Returns true only when the line was handed to the
+ * tracker; a caller that reports a failure once sets its mark only then (a line dropped by
+ * the cap, sampling or the re-entry guard is reported again later).
+ */
+declare function diFail(feature: string, className: string, functionName: string, extras?: Record<string, unknown>): boolean;
+/** `fail` line (ERROR) for a caught error: adds `en` and `st`. Returns true as `diFail` does. */
+declare function diFailCatch(feature: string, className: string, functionName: string, error: unknown): boolean;
+/** `retry` line (WARN). Sampled. */
+declare function diRetry(feature: string, className: string, functionName: string, extras?: Record<string, unknown>): void;
+/** `start` line (INFO). Sampled. */
+declare function diStart(feature: string, className: string, functionName: string, extras?: Record<string, unknown>): void;
+/** `success` line (INFO). Sampled. */
+declare function diSuccess(feature: string, className: string, functionName: string, extras?: Record<string, unknown>): void;
+export { version, ContextEvent, ContextGenerator, ContextFilter, ContextPrimitive, FilterProvider, RuleSet, RuleSetProvider, ConditionalContextProvider, DynamicContext, GlobalContexts, globalContexts, PluginContexts, pluginContexts, resolveDynamicContext, getSchemaParts, validateVendorParts, validateVendor, getRuleParts, isValidRule, isStringArray, isValidRuleSetArg, isSelfDescribingJson, isRuleSet, isContextCallbackFunction, isContextPrimitive, isFilterProvider, isRuleSetProvider, isConditionalContextProvider, matchSchemaAgainstRuleSet, matchSchemaAgainstRule, CorePlugin, Payload, EventJsonWithKeys, EventJson, JsonProcessor, PayloadBuilder, payloadBuilder, payloadJsonProcessor, isNonEmptyJson, isJson, SelfDescribingJson, SelfDescribingJsonArray, Timestamp, TrueTimestamp, DeviceTimestamp, CommonEventProperties, TrackerCore, CoreConfiguration, CorePluginConfiguration, CustomTags, trackerCore, SelfDescribingEvent, buildSelfDescribingEvent, PageViewEvent, buildPageView, PagePingEvent, buildPagePing, StructuredEvent, CustomEvent, NetworkRequestEvent, buildStructEvent, buildCustomEvent, buildNetworkRequestEvent, buildConvivaVideoEvent, LinkClickEvent, ButtonClickEvent, ClickAncestorAttributes, clickElementEvent, buildLinkClick, buildButtonClick, ApplicationBackgroundEvent, buildApplicationBackgroundEvent, ApplicationForegroundEvent, buildApplicationForegroundEvent, buildDiagnosticInfoEvent, removeEmptyProperties, LOG_LEVEL, Logger, LOG, base64urldecode, base64urlencode, base64encode, base64decode, base64Encoding, base64Decoding, DI_LEVEL_OFF, DI_LEVEL_ERROR, DI_LEVEL_WARN, DI_LEVEL_INFO, DI_DEFAULT_LIM, DI_DEFAULT_PCT, diParseLevel, diParseLim, diParsePct, diSampleNumber, diApplyConfig, diGetLevel, diGetLim, diGetPct, diGetDsn, diGetDss, DiTopFields, DiContext, diSetContext, diClearContext, diIsEmitting, diResetEmitterState, diFail, diFailCatch, diRetry, diStart, diSuccess };
